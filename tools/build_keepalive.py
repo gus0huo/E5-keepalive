@@ -2,10 +2,10 @@
 """
 tools/build_keepalive.py —— 读取 schedule.yml，生成 .github/workflows/keepalive.yml
 
-纯 exact 模式：
-- 每个时间段（北京时间）为次日抽取 1 个精确随机时刻，换算 UTC 写入 cron
-- 随机种子 = 目标日期 + 波次：同一天重复运行结果相同（幂等），每天各不相同
-- 每晚由 Rebuild Schedule 调用一次并提交；生成失败时旧时刻继续生效（降级不中断）
+抽签模式（静态 cron + 每日抽签）：
+- 每个时间段生成 candidate_points 个候选触发点（每周换一批，位置随机）
+- 每日运行时从候选点中抽签选 1 个执行（其余几秒退出），每天不同
+- cron 静态稳定（每周才更新），GitHub 调度器始终同步，不会漏跑
 - 一般不需要手动运行：Actions -> Rebuild Schedule 会自动调用本脚本
 """
 
@@ -84,10 +84,13 @@ def load_config():
     except yaml.YAMLError as exc:
         die(f"{CONFIG_PATH} 不是合法 YAML：{exc}")
 
-    # exact 模式已移除的旧字段，出现时提示并忽略
-    for legacy in ("candidate_points", "rotate"):
-        if legacy in cfg:
-            print(f"[提示] {legacy} 已在精确时刻模式中移除，此字段被忽略")
+    # 旧字段提示
+    if "rotate" in cfg:
+        print("[提示] rotate 已固定为 weekly，此字段被忽略")
+
+    n_points = int(cfg.get("candidate_points", 8))
+    if not 2 <= n_points <= 16:
+        die("candidate_points 需在 2~16 之间")
 
     waves_raw = cfg.get("waves") or []
     if not waves_raw:
@@ -99,11 +102,11 @@ def load_config():
         where = f"waves[{i}]"
 
         if "plan" in w:
-            die(f"{where} 的 plan 字段已更名，请改用 plan_min 和 plan_max（如 plan_min: 70, plan_max: 90）")
+            die(f"{where} 的 plan 字段已更名，请改用 plan_min 和 plan_max")
 
         time_str = str(w.get("time", ""))
         if "-" not in time_str:
-            die(f'{where} 缺少 time 或格式错误，应为 "HH:MM-HH:MM"，如 "05:00-07:00"')
+            die(f'{where} 缺少 time 或格式错误，应为 "HH:MM-HH:MM"')
         left, right = time_str.split("-", 1)
         start = parse_hhmm(left, f"{where}.time")
         end = parse_hhmm(right, f"{where}.time")
@@ -117,69 +120,62 @@ def load_config():
         if plan_ref is None:
             plan_ref = (plan_min, plan_max)
         elif (plan_min, plan_max) != plan_ref:
-            die(
-                f"各行的 plan_min/plan_max 必须一致（这是每天总量）："
-                f"{where} 是 {plan_min}~{plan_max}，与第一行 {plan_ref[0]}~{plan_ref[1]} 不同"
-            )
+            die(f"各行的 plan_min/plan_max 必须一致（每天总量）：{where} 不同于第一行")
 
         percent = parse_percent(w.get("percent"), where)
         parsed.append({
-            "index": i,
-            "label": time_str,
-            "start": start,
-            "end": end,
+            "index": i, "label": time_str,
+            "start": start, "end": end,
             "notify": "true" if w.get("notify") else "false",
             "percent": percent,
         })
 
-    # 校验：最后一波必须 100%（rest），其他波次不能是 rest
     last = parsed[-1]
     if last["percent"] != "rest":
-        die(f'最后一波（{last["label"]}）的 percent 必须是 100（跑完剩余），当前是：{last["percent"]}')
+        die(f'最后一波（{last["label"]}）的 percent 必须是 100（跑完剩余）')
     for w in parsed[:-1]:
         if w["percent"] == "rest":
-            die(f'只有最后一波可以填 100/rest，waves[{w["index"]}]（{w["label"]}）不是最后一波')
-
-    sum_hi = 0
-    for w in parsed[:-1]:
-        sum_hi += int(w["percent"].split("-")[-1])
-    if sum_hi > 100:
-        print(f"[提示] 前几波 percent 上限之和为 {sum_hi}%，超出部分会被自动压缩，不影响每天恰好完成总计划")
+            die(f'只有最后一波可以填 100/rest，waves[{w["index"]}] 不是最后一波')
 
     plan_env = f"{plan_ref[0]}-{plan_ref[1]}" if plan_ref[0] != plan_ref[1] else str(plan_ref[0])
-    return parsed, plan_env
+    return parsed, plan_env, n_points
 
 
-def target_run_date() -> str:
-    """随机时刻所属的日期：北京时间 12 点前运行算今天，12 点后算明天。
-    生成器固定每晚 20:07 运行 → 生成次日的时刻；同日重复运行幂等。"""
+def rotation_period() -> str:
+    """候选触发点的更换周期（每周一批，北京时间）。"""
     now = datetime.now(timezone.utc) + timedelta(hours=8)
-    day = now.date() if now.hour < 12 else now.date() + timedelta(days=1)
-    return day.strftime("%Y-%m-%d")
+    iso_year, iso_week, _ = now.isocalendar()
+    return f"{iso_year}-W{iso_week:02d}"
 
 
-def pick_exact_point(wave: dict, period: str, used: set) -> tuple[int, int]:
-    """在时间段内抽 1 个精确随机时刻（北京时间），换算为 UTC (小时, 分钟)。"""
+def pick_points(wave: dict, n_points: int, period: str, used: set) -> list[tuple[int, int]]:
+    """在时间段内抽 n_points 个候选触发点（北京时间），换算为 UTC (小时, 分钟)。
+    位置由每周种子决定 → 每周一自动换一批新位置。"""
     duration = (wave["end"] - wave["start"]) % 1440
-    rng = random.Random(f"exact|{period}|{wave['index']}|{wave['label']}")
-    offset = rng.randrange(duration)
-    utc_minutes = (wave["start"] + offset - 8 * 60) % 1440   # 北京时间 - 8h = UTC
-    key = (utc_minutes // 60, utc_minutes % 60)
-    while key in used:            # 跨波次撞点时顺延 1 分钟
-        utc_minutes = (utc_minutes + 1) % 1440
+    count = min(n_points, duration)
+    rng = random.Random(f"points|{period}|{wave['index']}|{wave['label']}")
+    offsets = sorted(rng.sample(range(duration), count))
+
+    points: list[tuple[int, int]] = []
+    for off in offsets:
+        utc_minutes = (wave["start"] + off - 8 * 60) % 1440
         key = (utc_minutes // 60, utc_minutes % 60)
-    used.add(key)
-    return key
+        while key in used:
+            utc_minutes = (utc_minutes + 1) % 1440
+            key = (utc_minutes // 60, utc_minutes % 60)
+        used.add(key)
+        points.append(key)
+    return sorted(points)
 
 
 # --------------------------------------------------------------------------- #
-# keepalive.yml 模板（@@xxx@@ 为占位符，由 build() 替换）
+# keepalive.yml 模板
 # --------------------------------------------------------------------------- #
 TEMPLATE = """# ============================================================
 # 此文件由 tools/build_keepalive.py 自动生成，请勿直接修改！
 # 要调整运行时间/波次/每天总量：改仓库根目录的 schedule.yml，
-# 然后运行 Actions -> Rebuild Schedule（每晚 20:07 也会自动重抽时刻）
-# 生成时间：@@GENERATED_AT@@ / 适用日期：@@PERIOD@@ / 每天总量：@@PLAN@@
+# 然后运行 Actions -> Rebuild Schedule（每周一自动更新候选点）
+# 生成时间：@@GENERATED_AT@@ / 候选批次：@@PERIOD@@ / 每天总量：@@PLAN@@
 # ============================================================
 name: E5 KeepAlive
 
@@ -200,7 +196,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      # 场次识别：把触发时刻映射为波次参数（精确时刻模式，无抽签）
+      # 抽签步骤：没中签的候选点在这里几秒退出，不产生实质消耗
       - name: Decide slot
         id: decide
         env:
@@ -208,10 +204,13 @@ jobs:
           SCHEDULE: ${{ github.event.schedule }}
         run: |
           python3 - <<'PYEOF'
+          import hashlib
           import os
+          from datetime import datetime, timedelta, timezone
 
-          # (UTC小时, UTC分钟) -> (波次名, 是否末波, 是否推送, 本波百分比)。由生成器注入
+          # (UTC小时, UTC分钟) -> (波次名, 槽位号, 是否末波, 是否推送, 本波百分比)
           SLOTS = @@SLOTS@@
+          N_POINTS = @@N_POINTS@@
 
           event = os.environ.get("EVENT", "")
           schedule = os.environ.get("SCHEDULE", "")
@@ -221,10 +220,12 @@ jobs:
               print("手动触发 -> window=manual（照跑 + 推送）")
           else:
               parts = schedule.split()
-              key = (int(parts[1]), int(parts[0]))   # cron 格式：分 时 * * *
-              window, is_last, notify, pct = SLOTS.get(key, ("w?", "false", "false", "30-50"))
-              run = "true"
-              print(f"schedule={schedule!r} -> wave={window} is_last={is_last} pct={pct}")
+              key = (int(parts[1]), int(parts[0]))
+              wave, slot, is_last, notify, pct = SLOTS.get(key, ("unknown", -1, "true", "false", "rest"))
+              date = (datetime.now(timezone.utc) + timedelta(hours=8)).strftime("%Y-%m-%d")
+              chosen = int(hashlib.sha256(f"pick|{date}|{wave}".encode()).hexdigest(), 16) % N_POINTS
+              run = "true" if slot == chosen else "false"
+              print(f"schedule={schedule!r} wave={wave} slot={slot} chosen={chosen} -> run={run}")
 
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
               f.write(f"run={run}\\nnotify={notify}\\nwindow={window}\\nis_last={is_last}\\npercent={pct}\\n")
@@ -294,8 +295,8 @@ jobs:
 
 
 def build() -> None:
-    waves, plan_env = load_config()
-    period = target_run_date()
+    waves, plan_env, n_points = load_config()
+    period = rotation_period()
 
     used: set = set()
     slots: dict = {}
@@ -303,15 +304,18 @@ def build() -> None:
     for i, wave in enumerate(waves):
         name = f"w{i + 1}"
         is_last = "true" if i == len(waves) - 1 else "false"
-        h, m = pick_exact_point(wave, period, used)
-        slots[(h, m)] = (name, is_last, wave["notify"], wave["percent"])
-        bj = (h * 60 + m + 480) % 1440
+        points = pick_points(wave, n_points, period, used)
         pct_label = wave["percent"] if wave["percent"] != "rest" else "100%跑完剩余"
         schedule_lines.append(
-            f"    # ==== {name}：北京时间 {wave['label']} → 抽定时刻 "
-            f"{bj // 60:02d}:{bj % 60:02d}（{period}）｜每天总量 {plan_env}，本波 {pct_label} ===="
+            f"    # ==== {name}：北京时间 {wave['label']}（{period} 批次，{len(points)} 个候选）"
+            f"｜每天总量 {plan_env}，本波 {pct_label} ===="
         )
-        schedule_lines.append(f"    - cron: '{m} {h} * * *'")
+        for slot, (h, m) in enumerate(points):
+            slots[(h, m)] = (name, slot, is_last, wave["notify"], wave["percent"])
+            bj = (h * 60 + m + 480) % 1440
+            schedule_lines.append(
+                f"    - cron: '{m} {h} * * *'   # {name} 候选 {slot + 1}：{bj // 60:02d}:{bj % 60:02d}"
+            )
         schedule_lines.append("")
 
     slots_lines = ",\n".join(f"            {key}: {slots[key]!r}" for key in sorted(slots))
@@ -322,10 +326,11 @@ def build() -> None:
         .replace("@@PLAN@@", plan_env)
         .replace("@@SCHEDULE@@", "\n".join(schedule_lines).rstrip())
         .replace("@@SLOTS@@", "{\n" + slots_lines + ",\n          }")
+        .replace("@@N_POINTS@@", str(n_points))
     )
     with open(OUTPUT_PATH, "w", encoding="utf-8") as f:
         f.write(content)
-    print(f"已生成 {OUTPUT_PATH}（适用日期 {period}，每天总量 {plan_env}，{len(slots)} 个精确时刻）")
+    print(f"已生成 {OUTPUT_PATH}（批次 {period}，每天总量 {plan_env}，每波 {n_points} 个候选，共 {len(slots)} 个触发点）")
 
 
 if __name__ == "__main__":
