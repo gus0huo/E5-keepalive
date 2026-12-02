@@ -3,7 +3,7 @@ name: Rebuild Schedule
 on:
   workflow_dispatch:          # 手动：改完 schedule.yml 后点一下
   schedule:
-    - cron: '7 12 * * *'      # 每天 UTC 12:07（北京 20:07）重抽次日的随机时刻
+    - cron: '17 0 * * 1'      # 每周一 UTC 0:17（北京 8:17）更新一批新候选点
 
 permissions:
   contents: read              # 推送走 PAT（GITHUB_TOKEN 被禁止改 workflow 文件）
@@ -16,8 +16,6 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v5
         with:
-          # 用 PAT 检出：这样后面 git push 用的也是它，
-          # 才有权限修改 .github/workflows/ 下的文件（GITHUB_TOKEN 被 GitHub 禁止）
           token: ${{ secrets.REPO_TOKEN }}
 
       - name: Setup Python
@@ -37,8 +35,8 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add .github/workflows/keepalive.yml
           if git diff --cached --quiet; then
-            echo "触发点无变化，跳过提交"
+            echo "候选点无变化，跳过提交"
           else
-            git commit -m "chore: 更新次日随机运行时刻"
+            git commit -m "chore: 更新每周运行候选点"
             git push
           fi
