@@ -2,7 +2,7 @@
 # 此文件由 tools/build_keepalive.py 自动生成，请勿直接修改！
 # 要调整运行时间/波次/每天总量：改仓库根目录的 schedule.yml，
 # 然后运行 Actions -> Rebuild Schedule（每周一自动更新候选点）
-# 生成时间：2026-12-03 03:19 UTC / 候选批次：2026-W49 / 每天总量：70-90
+# 生成时间：2026-12-04 00:44 UTC / 候选批次：2026-W49 / 每天总量：70-90
 # ============================================================
 name: E5 KeepAlive
 
@@ -101,11 +101,11 @@ jobs:
           else:
               parts = schedule.split()
               key = (int(parts[1]), int(parts[0]))
-              wave, slot, is_last, notify, pct = SLOTS.get(key, ("unknown", -1, "true", "false", "rest"))
+              window, slot, is_last, notify, pct = SLOTS.get(key, ("unknown", -1, "true", "false", "rest"))
               date = (datetime.now(timezone.utc) + timedelta(hours=8)).strftime("%Y-%m-%d")
-              chosen = int(hashlib.sha256(f"pick|{date}|{wave}".encode()).hexdigest(), 16) % N_POINTS
+              chosen = int(hashlib.sha256(f"pick|{date}|{window}".encode()).hexdigest(), 16) % N_POINTS
               run = "true" if slot == chosen else "false"
-              print(f"schedule={schedule!r} wave={wave} slot={slot} chosen={chosen} -> run={run}")
+              print(f"schedule={schedule!r} wave={window} slot={slot} chosen={chosen} -> run={run}")
 
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
               f.write(f"run={run}\nnotify={notify}\nwindow={window}\nis_last={is_last}\npercent={pct}\n")
