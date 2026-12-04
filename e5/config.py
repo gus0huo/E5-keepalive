@@ -35,6 +35,7 @@ class Account:
     enable_writes: bool = False
     expiry: str = ""
     expiry_scan_user: str = ""
+    auth_mode: str = "secret"
 
     @property
     def key(self):
@@ -55,6 +56,7 @@ def load_accounts():
             "name": "默认账户", "tenant_id": os.getenv("AZURE_TENANT_ID", ""),
             "client_id": os.getenv("AZURE_CLIENT_ID", ""),
             "client_secret": os.getenv("AZURE_CLIENT_SECRET", ""),
+            "auth_mode": os.getenv("AZURE_AUTH_MODE", "").strip() or "secret",
             "users": [u.strip() for u in os.getenv("TARGET_USERS", "").split(",") if u.strip()],
             "expiry": os.getenv("EXPIRY_DATE", ""),
             "expiry_scan_user": os.getenv("EXPIRY_SCAN_USER", ""),
@@ -69,9 +71,15 @@ def load_accounts():
         try:
             if not isinstance(item, dict):
                 raise ConfigError(f"{where} 必须是对象")
-            for key in ("tenant_id", "client_id", "client_secret"):
+            mode = item.get("auth_mode", "secret")
+            if mode not in ("secret", "oidc"):
+                raise ConfigError(f"{where}.auth_mode 必须为 secret 或 oidc")
+            for key in ("tenant_id", "client_id"):
                 if not isinstance(item.get(key), str) or not item[key].strip():
                     raise ConfigError(f"{where}.{key} 必须为非空字符串")
+            secret = item.get("client_secret", "")
+            if not isinstance(secret, str) or (mode == "secret" and not secret.strip()):
+                raise ConfigError(f"{where}.client_secret 必须为非空字符串（oidc 模式可省略）")
             for key in ("tenant_id", "client_id"):
                 if not guid.fullmatch(item[key].strip()):
                     raise ConfigError(f"{where}.{key} 必须为 GUID")
@@ -96,9 +104,9 @@ def load_accounts():
             if not isinstance(scan, str):
                 raise ConfigError(f"{where}.expiry_scan_user 必须为字符串")
             acc = Account(name.strip(), item["tenant_id"].strip(), item["client_id"].strip(),
-                          item["client_secret"], users,
+                          secret, users,
                           boolean(item.get("enable_writes", default_writes), f"{where}.enable_writes"),
-                          expiry, scan.strip())
+                          expiry, scan.strip(), mode)
             if acc.key in identities:
                 raise ConfigError(f"{where} 与前面的租户/客户端身份重复")
             identities.add(acc.key)

@@ -101,7 +101,7 @@ class RunnerTests(unittest.TestCase):
         client = Mock()
         client.call.side_effect = lambda method, path, **kwargs: Result(403, outcome="fail") if "/chats" in path else Result(200, {}, "ok")
         runner.probe_capabilities(client, entry, "uid")
-        self.assertIn("chats", entry["disabled"])
+        self.assertIn("chats", runner.disabled_for(entry, "uid"))
         client.call.reset_mock()
         for _ in range(20):
             runner.read_action(client, entry, "uid")
@@ -117,6 +117,8 @@ class RunnerTests(unittest.TestCase):
             client.checkpoint()
             return Result(404, outcome="skip")
         with patch.object(MemoryClient, "call", skip):
+            result = self.run_account()
+            self.assertTrue(result["error"])
             result = self.run_account()
         self.assertTrue(result["error"])
         self.assertEqual(result["entry"]["stats"]["activity"]["ok"], 0)

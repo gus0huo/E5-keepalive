@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import copy
 import json
+import math
 import os
 import re
 import tempfile
@@ -18,14 +19,15 @@ class StateError(RuntimeError):
 
 
 def new_state():
-    return {"version": 2, "day": "", "accounts": {}, "cleanup": []}
+    return {"version": 2, "day": "", "accounts": {}, "cleanup": [], "maintenance": {}}
 
 
 def validate(data):
     if (not isinstance(data, dict) or data.get("version") != 2
             or not isinstance(data.get("day"), str)
             or not isinstance(data.get("accounts"), dict)
-            or not isinstance(data.get("cleanup"), list)):
+            or not isinstance(data.get("cleanup"), list)
+            or not isinstance(data.get("maintenance", {}), dict)):
         raise StateError("账本结构无效；已停止运行，避免静默重置额度")
     if data["day"]:
         try:
@@ -58,6 +60,15 @@ def validate(data):
             raise StateError("账本预留动作无效")
         if type(entry.get("unknown_jobs")) is not int or entry["unknown_jobs"] < 0:
             raise StateError("账本中断统计无效")
+        if (not isinstance(entry.get("user_disabled", {}), dict)
+                or any(not re.fullmatch(r"[a-f0-9]{32}", k) or not isinstance(v, list)
+                       or any(not isinstance(category, str) for category in v)
+                       for k, v in entry.get("user_disabled", {}).items())
+                or not isinstance(entry.get("capability_checked", []), list)
+                or any(not isinstance(k, str) or not re.fullmatch(r"[a-f0-9]{32}", k) for k in entry.get("capability_checked", []))):
+            raise StateError("账本用户能力字段无效")
+        if "retry_until" in entry and (type(entry["retry_until"]) not in (int, float) or not math.isfinite(entry["retry_until"]) or entry["retry_until"] < 0):
+            raise StateError("账本限流等待时间无效")
     for item in data["cleanup"]:
         if (not isinstance(item, dict) or item.get("kind") not in ("draft", "event", "folder")
                 or not isinstance(item.get("account"), str) or not re.fullmatch(r"[a-f0-9]{32}", item["account"])

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 import random
 import re
 import time
@@ -9,7 +10,7 @@ import uuid
 from datetime import date, datetime, timedelta, timezone
 from urllib.parse import quote
 
-from .graph import AuthError, DeadlineError, GraphClient, TokenProvider, stats
+from .graph import AuthError, DeadlineError, DeferredError, GraphClient, TokenProvider, stats
 from .state import StateError
 
 BJ = timezone(timedelta(hours=8))
@@ -35,7 +36,7 @@ def prepare_day(store, day):
                 notes.append(f"上次运行日 {data['day']} 存在未完成/失败波次（账户标识 {key[:8]}）；未把旧日缺口算入今天")
         data["accounts"] = {}
     data["day"] = day
-    store.save(force=True)
+    store.save()
     return notes
 
 
@@ -46,7 +47,11 @@ def entry_for(store, account, schedule):
         "target": stable_int(f"target|{day}|{account.key}", lo, hi),
         "used": 0, "waves": {}, "stats": {"activity": stats(), "health": stats(), "cleanup": stats()},
         "disabled": [], "pending": None, "unknown_jobs": 0,
+        "user_disabled": {}, "capability_checked": [],
     })
+    # Additive v2 migration: preserve all existing quotas and pending writes.
+    entry.setdefault("user_disabled", {})
+    entry.setdefault("capability_checked", [])
     if entry.get("pending"):
         # Reserved quota is deliberately not replayed after an unclean stop.
         # A write intent remains in cleanup independently across date changes.
@@ -104,13 +109,35 @@ READS = (
 )
 
 
+def user_key(uid):
+    return hashlib.sha256(uid.encode()).hexdigest()[:32]
+
+
+def disabled_for(entry, uid):
+    return entry.setdefault("user_disabled", {}).setdefault(user_key(uid), [])
+
+
+def available_reads(entry, uid):
+    denied = disabled_for(entry, uid)
+    return [item for item in READS if item[0] not in denied]
+
+
+def available_writes(entry, uid):
+    denied = disabled_for(entry, uid)
+    return [kind for kind, category in (("draft", "mail"), ("event", "calendar"), ("folder", "drive"))
+            if f"write_{kind}" not in denied and category not in denied]
+
+
 def probe_capabilities(client, entry, uid):
     """Optional permissions are probed as health checks, not random failures.
 
-    Recheck on every run so a corrected permission can take effect that day.
+    Cached per user for the day; manual runs explicitly recheck permissions.
     An actual activity failure is still a failure, even if a probe succeeded.
     """
-    entry["disabled"] = [key for key in entry["disabled"] if key.startswith("write_")]
+    key = user_key(uid)
+    # A user-scoped rejection must never disable another user's service.
+    entry.setdefault("user_disabled", {})[key] = []
+    denied = disabled_for(entry, uid)
     checked = set()
     for category, suffix in READS:
         if category in checked:
@@ -118,18 +145,21 @@ def probe_capabilities(client, entry, uid):
         checked.add(category)
         result = client.call("GET", f"/users/{uid}{suffix}", bucket="health")
         if result.status in (401, 403):
-            entry["disabled"].append(category)
+            denied.append(category)
+    checked_users = entry.setdefault("capability_checked", [])
+    if key not in checked_users:
+        checked_users.append(key)
     client.checkpoint()
 
 
 def read_action(client, entry, uid):
-    available = [item for item in READS if item[0] not in entry["disabled"]]
+    available = available_reads(entry, uid)
     if not available:
         raise RuntimeError("没有可用的活动接口，请修复应用权限后重试或等待次日重新检测")
     category, suffix = random.choice(available)
     result = client.call("GET", f"/users/{uid}{suffix}")
     if result.status in (401, 403):
-        entry["disabled"].append(category)
+        disabled_for(entry, uid).append(category)
     return result
 
 
@@ -202,7 +232,7 @@ def cleanup_item(store, client, item):
 
 
 def write_action(store, client, account, uid):
-    kinds = [k for k in ("draft", "event", "folder") if f"write_{k}" not in client.entry["disabled"]]
+    kinds = available_writes(client.entry, uid)
     if not kinds:
         return None
     kind = random.choice(kinds)
@@ -210,6 +240,8 @@ def write_action(store, client, account, uid):
     item = {"account": account.key, "uid": uid, "kind": kind, "marker": marker,
             "created": datetime.now(timezone.utc).isoformat()}
     store.data["cleanup"].append(item)
+    if client.entry.get("pending"):
+        client.entry["pending"]["marker"] = marker
     store.save()  # Persist the intent BEFORE any side effect.
     if kind == "draft":
         path = f"/users/{uid}/messages"
@@ -231,7 +263,7 @@ def write_action(store, client, account, uid):
         cleanup_item(store, client, item)
     elif result.outcome == "fail":
         if result.status in (401, 403):
-            client.entry["disabled"].append(f"write_{kind}")
+            disabled_for(client.entry, uid).append(f"write_{kind}")
         store.data["cleanup"].remove(item)
         store.save()
     # Unknown POST outcome is never replayed; a future run searches its marker.
@@ -280,12 +312,19 @@ def process_account(store, account, schedule, wave_index, deadline):
     initial_ok = entry["stats"]["activity"]["ok"]
     initial_attempts = entry["stats"]["activity"]["attempts"]
     try:
+        if entry.get("retry_until", 0) > time.time():
+            raise DeadlineError("上次限流等待尚未结束，保留进度，后续波次再继续")
+        entry.pop("retry_until", None)
         for item in list(store.data["cleanup"]):
             if item["account"] == account.key:
                 cleanup_item(store, client, item)
         users = resolve_users(client, account)
         result["users"] = len(users)
-        probe_capabilities(client, entry, users[0])
+        if os.getenv("GITHUB_EVENT_NAME") == "workflow_dispatch":
+            entry["capability_checked"] = []
+        for uid in users:
+            if user_key(uid) not in entry["capability_checked"]:
+                probe_capabilities(client, entry, uid)
         # Optional inspection failure does not decide activity success.
         result["sub"], result["expiry"] = subscription_info(client, account, users[0])
         for index, definition in enumerate(schedule["waves"][:wave_index + 1]):
@@ -308,16 +347,21 @@ def process_account(store, account, schedule, wave_index, deadline):
             while wave["used"] < wave["budget"]:
                 if time.monotonic() + 90 >= deadline:
                     raise DeadlineError("剩余时间不足，已保存进度供后续波次继续")
-                available_writes = account.enable_writes and any(f"write_{k}" not in entry["disabled"] for k in ("draft", "event", "folder"))
-                use_write = available_writes and wave["budget"] - wave["used"] >= 2 and random.random() < 0.15
-                if not use_write and not any(category not in entry["disabled"] for category, _ in READS):
+                eligible = [uid for uid in users if available_reads(entry, uid) or (account.enable_writes and available_writes(entry, uid))]
+                if not eligible:
                     raise RuntimeError("所有活动接口均不可用，请修复权限后重试或次日重新检测")
+                uid = random.choice(eligible)
+                can_write = account.enable_writes and bool(available_writes(entry, uid))
+                use_write = can_write and wave["budget"] - wave["used"] >= 2 and random.random() < 0.15
+                if not use_write and not available_reads(entry, uid):
+                    use_write = can_write and wave["budget"] - wave["used"] >= 2
+                    if not use_write:
+                        raise RuntimeError("剩余额度不足以执行可用写入动作")
                 cost = 2 if use_write else 1
                 entry["pending"] = {"wave": wave_id, "reserved": cost, "write": use_write}
                 entry["used"] += cost
                 wave["used"] += cost
                 store.save()  # Reserve before dispatch; never blindly replay on restart.
-                uid = random.choice(users)
                 if use_write:
                     action = write_action(store, client, account, uid)
                     if action is not None and action.outcome == "fail":
@@ -335,12 +379,28 @@ def process_account(store, account, schedule, wave_index, deadline):
             result["error"] = "本次活动或清理存在失败/结果不确定，请查看分项统计"
         if entry["stats"]["activity"]["attempts"] > initial_attempts and entry["stats"]["activity"]["ok"] == initial_ok:
             result["error"] = "本次活动接口没有成功响应，不能视为执行成功"
+        if entry["used"] > 0 and entry["stats"]["activity"]["ok"] == 0:
+            result["error"] = "今日活动尚无成功记录，不能把全部跳过后的重跑显示为成功"
         if entry.get("unknown_jobs"):
             result["error"] = "今日存在中断后结果不确定的动作，未重复执行"
         if any(entry["stats"][k]["fail"] or entry["stats"][k]["uncertain"] for k in ("activity", "cleanup")):
             result["error"] = result["error"] or "今日存在活动/清理失败，不能把重复运行显示为全部成功"
         if any(item["account"] == account.key for item in store.data["cleanup"]):
             result["error"] = "仍有待清理或结果不确定的写入对象"
+    except DeferredError as exc:
+        pending = entry.get("pending")
+        if pending and (not pending["write"] or exc.rejected_create):
+            # Known throttling rejection / safe read can continue later without
+            # pretending that its reserved logical operation was completed.
+            amount = pending["reserved"]
+            entry["used"] -= amount
+            entry["waves"][pending["wave"]]["used"] -= amount
+            marker = pending.get("marker")
+            if exc.rejected_create and marker:
+                store.data["cleanup"] = [item for item in store.data["cleanup"] if item["marker"] != marker]
+            entry["pending"] = None
+        entry["retry_until"] = exc.until
+        result["error"] = str(exc)
     except StateError:
         raise  # A persistence failure must stop ALL new side effects.
     except (AuthError, DeadlineError, RuntimeError) as exc:

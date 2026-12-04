@@ -2,6 +2,11 @@ name: Rebuild Schedule
 
 on:
   workflow_dispatch:
+    inputs:
+      recovery_month:
+        description: '自动恢复使用的月份（可留空；只接受当前月份）'
+        required: false
+        type: string
   schedule:
     # UTC 月末 16:17 = 北京次日 00:17；仅北京每月 1 日真正生成。
     - cron: '17 16 28-31 * *'
@@ -23,11 +28,15 @@ jobs:
         id: due
         env:
           EVENT: ${{ github.event_name }}
+          RECOVERY_MONTH: ${{ inputs.recovery_month }}
         run: |
           python3 - <<'PY'
           import os
           from datetime import datetime, timedelta, timezone
           now = datetime.now(timezone(timedelta(hours=8)))
+          requested = os.environ.get('RECOVERY_MONTH', '')
+          if requested and requested != now.strftime('%Y-%m'):
+              raise SystemExit('恢复请求的月份已过期，请运行当前月份的重建')
           due = os.environ['EVENT'] == 'workflow_dispatch' or now.day == 1
           with open(os.environ['GITHUB_OUTPUT'], 'a') as stream:
               stream.write(f"run={str(due).lower()}\n")

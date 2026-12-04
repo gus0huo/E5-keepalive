@@ -103,6 +103,8 @@ on:
 
 permissions:
   contents: write  # Durable checkpoints are written only to e5-state by the app.
+  actions: write   # Recover a missed monthly rebuild through workflow_dispatch.
+  id-token: write  # Optional Entra OIDC; secret authentication remains supported.
 
 concurrency:
   group: e5-keepalive
@@ -127,12 +129,15 @@ jobs:
       - name: Run sandbox checks
         env:
           STATE_GITHUB_TOKEN: ${{{{ github.token }}}}
+          SCHEDULE_GITHUB_TOKEN: ${{{{ github.token }}}}
+          E5_DEFAULT_BRANCH: ${{{{ github.event.repository.default_branch }}}}
           SCHEDULE_CRON: ${{{{ github.event.schedule }}}}
           MAX_RUNTIME_SECONDS: '1800'
           E5_ACCOUNTS: ${{{{ secrets.E5_ACCOUNTS }}}}
           AZURE_TENANT_ID: ${{{{ secrets.AZURE_TENANT_ID }}}}
           AZURE_CLIENT_ID: ${{{{ secrets.AZURE_CLIENT_ID }}}}
           AZURE_CLIENT_SECRET: ${{{{ secrets.AZURE_CLIENT_SECRET }}}}
+          AZURE_AUTH_MODE: ${{{{ vars.AZURE_AUTH_MODE }}}}
           TARGET_USERS: ${{{{ vars.TARGET_USERS }}}}
           ENABLE_WRITES: ${{{{ vars.ENABLE_WRITES }}}}
           NOTIFY_SERVERCHAN_KEY: ${{{{ secrets.NOTIFY_SERVERCHAN_KEY }}}}
@@ -144,6 +149,7 @@ jobs:
           NOTIFY_SMTP_PASS: ${{{{ secrets.NOTIFY_SMTP_PASS }}}}
           NOTIFY_SMTP_TO: ${{{{ secrets.NOTIFY_SMTP_TO }}}}
           NOTIFY_SMTP_FROM: ${{{{ secrets.NOTIFY_SMTP_FROM }}}}
+          HEARTBEAT_URL: ${{{{ secrets.HEARTBEAT_URL }}}}
         run: python main.py
 """
     return json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", workflow

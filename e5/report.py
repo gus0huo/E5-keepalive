@@ -30,7 +30,7 @@ class RedactFilter(logging.Filter):
 
 
 def setup_logging():
-    SECRETS[:] = [value for key, value in os.environ.items() if value and any(part in key for part in ("TOKEN", "SECRET", "PASS", "SERVERCHAN_KEY"))]
+    SECRETS[:] = [value for key, value in os.environ.items() if value and any(part in key for part in ("TOKEN", "SECRET", "PASS", "SERVERCHAN_KEY", "HEARTBEAT_URL"))]
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
     for handler in logging.getLogger().handlers:
         handler.addFilter(RedactFilter())
@@ -73,6 +73,34 @@ def write_summary(title, body):
         except OSError:
             return False
     return True
+
+
+def notification_body(results, alerts, pending, day):
+    """A brief user-facing notification; diagnostics stay in Step Summary."""
+    lines = [day]
+    for result in results:
+        entry = result["entry"]
+        complete = all(entry["waves"].get(key, {}).get("status") == "completed" for key in ("w1", "w2", "w3"))
+        status = "需处理" if result["error"] else ("已完成" if complete else "进行中")
+        name = str(result["name"]).replace("\n", " ").replace("\r", " ")
+        lines.append(f"{name}：{status} {entry['used']}/{entry['target']}")
+        expiry = result.get("expiry", "")
+        if re.match(r"^\d{4}-\d{2}-\d{2}", expiry):
+            label = "到期线索" if "邮件" in expiry else "配置到期日"
+            lines.append(f"  {label}：{expiry[:10]}")
+        if result["error"]:
+            error = str(result["error"]).replace("\n", " ")
+            lines.append("  " + error[:100])
+    for alert in list(dict.fromkeys(alerts))[:3]:
+        lines.append(str(alert).replace("\n", " ")[:100])
+    if pending:
+        lines.append(f"待清理：{pending} 项，请查看详情。")
+    repo, run_id = os.getenv("GITHUB_REPOSITORY", ""), os.getenv("GITHUB_RUN_ID", "")
+    # Add the public run URL after redaction: GUID redaction must not break URLs.
+    body = redact("\n\n".join(lines))
+    if re.fullmatch(r"[\w.-]+/[\w.-]+", repo) and run_id.isdigit():
+        body += f"\n\n详情：https://github.com/{repo}/actions/runs/{run_id}"
+    return body
 
 
 def notify(title, body):
