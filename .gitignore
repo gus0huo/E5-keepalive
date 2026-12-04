@@ -1,3 +1,5 @@
 .e5_state.json
 __pycache__/
 *.pyc
+.review/
+.e5_state.json.*

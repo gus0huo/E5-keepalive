@@ -1,0 +1,44 @@
+{
+  "version": 2,
+  "period": "2026-12",
+  "timezone": "Asia/Shanghai",
+  "daily_calls": [
+    70,
+    90
+  ],
+  "waves": [
+    {
+      "id": "w1",
+      "window": "06:00-08:00",
+      "percent": [
+        30,
+        50
+      ],
+      "notify": false,
+      "beijing_time": "07:42",
+      "cron": "42 23 * * *"
+    },
+    {
+      "id": "w2",
+      "window": "08:00-10:00",
+      "percent": [
+        30,
+        50
+      ],
+      "notify": false,
+      "beijing_time": "09:11",
+      "cron": "11 1 * * *"
+    },
+    {
+      "id": "w3",
+      "window": "10:00-12:00",
+      "percent": [
+        100,
+        100
+      ],
+      "notify": true,
+      "beijing_time": "10:37",
+      "cron": "37 2 * * *"
+    }
+  ]
+}

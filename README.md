@@ -1,201 +1,183 @@
 # E5 KeepAlive
 
-通过 GitHub Actions 定时调用 Microsoft Graph API，维持 Microsoft 365 E5 开发者订阅的"开发活跃度"。零服务器、零成本、凭证全托管于 GitHub Secrets，运行日志自动脱敏。
+通过 GitHub Actions 定时执行 Microsoft Graph 沙盒接口检查，支持多个 Microsoft 365 开发者租户、每日逻辑预算、持久账本和通知。Python 3.11+。
 
-> **免责声明**：本项目为社区工具，只能提高续订概率，不保证 100% 续期成功。使用本项目即代表你理解：自动化调用与微软开发者计划的"真实开发活动"要求存在差异，请勿在 E5 账号中存放不可替代的数据。本项目与 Microsoft 无任何关联。
+调用成功只表示接口可用，不能证明订阅会续期。微软没有公布本项目采用的调用次数或随机时刻能提高续期概率的规则。订阅状态、人工填写日期和邮件中的日期线索都不是续期承诺。
 
-## 功能特性
+## 每月三个固定时点
 
-- **表格式调度配置**：`schedule.yml` 一张表定义波次 / 时间段(北京) / 每天总量区间 / 各波百分比 / 推送，维护者零代码门槛
-- **多 E5 账户**：一段 JSON 管理多个租户，单账户故障不影响其他账户
-- **智能预算**：每天总量在 plan_min~plan_max 随机抽取，按波次百分比递减执行，末波跑完剩余，每天恰好完成总量
-- **随机运行时刻**：每波生成多个候选触发点（每周换一批随机位置），每日抽签执行 1 个
-- **按需推送**：末波运行后推送表格版汇总（账户 / 用户 / 今日请求 / 各波时间(请求数) / 到期时间）
-- **订阅体检**：推送附带订阅状态（仅显示 E5 相关 SKU）与到期时间推算
-- **行为友好**：写操作即建即删不留残留；429/5xx 自动退避；404/507 优雅跳过；网络异常自动重试
-- **崩溃容错**：中途失败已执行次数自动记账，不丢不超
-- **日志脱敏**：UPN、GUID、密钥在日志中自动打码
+北京时间（Asia/Shanghai）每天运行三次，分别从以下时间段抽取一个分钟：
 
-## 工作原理
+| 波次 | 时间段（含起点，不含终点） | 默认预算 | 默认通知 |
+|---|---|---|---|
+| w1 | 06:00–08:00 | 当日目标的 30%–50% | 否 |
+| w2 | 08:00–10:00 | 当日目标的 30%–50% | 否 |
+| w3 | 10:00–12:00 | 当日剩余额度 | 是 |
 
-```
-schedule.yml（表格配置）
-   └─ tools/build_keepalive.py 生成调度（每周一自动更新候选点）
-        └─ GitHub Actions 定时触发 → 每波候选点抽签（N 选 1）
-             └─ OAuth 2.0 client_credentials → 按用户均摊预算调用 Graph API
-                  └─ 记账（按北京日期跨波累计 + 运行流水）→ 表格汇总 → 推送
-```
+生成结果写入 `schedule.json` 和 `.github/workflows/keepalive.yml`，当月每天沿用。没有每日候选点、抽签或额外保活触发。时间段与当天预算分别管理。
 
-## 项目结构
+`Rebuild Schedule` 在北京时间每月 1 日 00:17 尝试重新生成。为正确处理 UTC 的月份边界，其 cron 在 UTC 每月 28–31 日 16:17 触发，并由第一步判断北京时间是否为 1 日；其他日期立即退出。GitHub 定时触发可能延迟或丢失，不保证准点执行。
 
-```
-E5-keepalive/
-├── .github/workflows/
-│   ├── keepalive.yml            # 自动生成（勿手改）：运行调度
-│   └── rebuild-schedule.yml     # 每周一自动更新候选点 / 手动重生成
-├── tools/
-│   └── build_keepalive.py       # 生成器：schedule.yml → keepalive.yml
-├── schedule.yml                 # 运行配置表（维护者唯一要改的文件）
-├── main.py                      # 主程序（调 API / 记账 / 脱敏 / 推送）
-├── requirements.txt
-├── README.md
-├── LICENSE
-├── .gitignore
-└── .e5_state.json               # 运行时产物（每日账本，Actions cache 传递）
-```
+同一个月份、配置和 seed 重建会得到相同的时点，防止重复点击重建导致换时。进入新月份使用新的月种子。生成器失败时继续沿用旧时点，但主程序会报告调度过期。
 
 ## 快速开始
 
-### 一、注册 Azure 应用（每个 E5 租户做一次）
+### 1. 注册每个租户的 Azure 应用
 
-1. 用该租户的**管理员账号**（`xxx@xxxxx.onmicrosoft.com`）登录 [portal.azure.com](https://portal.azure.com)
-2. 「应用注册」→「新注册」→ 名称随意 → 账户类型「**仅此组织目录中的账户**」→ 重定向 URI 留空
-3. 记下 **应用程序(客户端) ID** 和 **目录(租户) ID**
-4. 「证书和密码」→「新建客户端密码」→ 复制 **Value**（只显示一次）
-5. 「API 权限」→「添加权限」→ Microsoft Graph → **应用程序权限**：
+在 Entra 管理中心注册“仅此组织目录中的账户”的应用，记录目录（租户）ID、应用程序（客户端）ID，并创建客户端密码。使用密码 **Value**，不是密码 ID。
 
-| 权限 | 用途 | 必需性 |
-|---|---|---|
-| User.Read.All | 读取用户列表 | 必需 |
-| Mail.ReadWrite | 邮件读写 + 到期邮件扫描 | 必需 |
-| Calendars.ReadWrite | 日历写操作 | 必需（可降为 Read） |
-| Files.ReadWrite.All | OneDrive 写操作 | 必需（可降为 Read） |
-| Group.Read.All / Notes.Read.All / Chat.ReadBasic.All | 只读接口 | 可选 |
-| Organization.Read.All | 订阅状态查询 | 可选 |
+添加 Microsoft Graph **应用程序权限**并授予管理员同意。默认只读，不要求为了运行脚本而授予写权限：
 
-6. 点击「**代表组织授予管理员同意**」，全部变成绿色勾
+| 权限 | 用途 |
+|---|---|
+| User.Read.All | 必需，解析指定用户或查找启用且有许可证的成员 |
+| Mail.Read | 可选，邮件及文件夹检查；邮件日期线索读取 |
+| Calendars.Read | 可选，日历检查 |
+| Files.Read.All | 可选，OneDrive 检查 |
+| Group.Read.All | 可选，组成员关系检查 |
+| Chat.ReadBasic.All | 可选，聊天列表检查 |
+| Organization.Read.All | 可选，开发者 SKU 状态 |
 
-### 二、创建仓库并上传文件
+至少需要一类活动服务可用。每次运行先做能力检查，明确拒绝访问的服务不加入本次活动池；其他服务继续运行。接口仍可能因为许可证、资源未开通、资源范围策略等原因失败。
 
-按项目结构放入全部文件（`keepalive.yml` 先放占位版，Rebuild 后自动替换）。
+OneNote 已移除，因为当前 Microsoft Graph OneNote API 不支持本项目采用的 app-only 认证。无需授予 Notes 权限。
 
-### 三、配置 Secret：`E5_ACCOUNTS`
+仅当确实需要写入测试时，显式设置 `enable_writes: true`，并分别将邮件、日历、文件权限改为 `Mail.ReadWrite`、`Calendars.ReadWrite`、`Files.ReadWrite.All`。仅授予应用真正需要的权限；写操作默认关闭。
 
-Settings → Secrets and variables → Actions → **Secrets** → New repository secret：
+### 2. 配置账户 Secret
+
+仓库 Settings → Secrets and variables → Actions → Secrets，创建 `E5_ACCOUNTS`：
 
 ```json
 [
   {
-    "name": "账户一",
-    "tenant_id": "<目录租户ID>",
-    "client_id": "<应用程序客户端ID>",
-    "client_secret": "<客户端密码Value>",
-    "users": ["user1@yourtenant.onmicrosoft.com", "user2@yourtenant.onmicrosoft.com"],
+    "name": "测试租户",
+    "tenant_id": "11111111-1111-1111-1111-111111111111",
+    "client_id": "22222222-2222-2222-2222-222222222222",
+    "client_secret": "替换为客户端密码Value",
+    "users": ["test@yourtenant.onmicrosoft.com"],
+    "enable_writes": false,
     "expiry": "2027-03-27",
-    "expiry_scan_user": "admin@yourtenant.onmicrosoft.com"
+    "expiry_scan_user": ""
   }
 ]
 ```
 
-> 存储前先在 [jsonlint.com](https://jsonlint.com) 校验。每项之间有逗号，最后一项后面没有逗号。`daily_calls` 字段已失效，每天总量统一由 `schedule.yml` 管理。
+不要把真实凭证粘贴到第三方 JSON 校验网站或提交到仓库。格式错误只报告行列，不打印原始 JSON。布尔值必须为 `true` / `false`，不能写成带引号的字符串。无效账户会在汇总中报错，其余有效账户仍可运行；全部无效则停止。
 
-### 四、（可选）通知渠道
+`users: []` 自动选择最多 25 个已启用、有许可证的成员，排除访客；指定 users 时按指定用户运行。账户名称可以相同，账本身份由租户 ID + 客户端 ID 的散列决定，改名不会重置预算。同一身份不可重复配置。
 
-| 渠道 | Secret 名 | 获取方式 |
-|---|---|---|
-| Server酱（微信） | `NOTIFY_SERVERCHAN_KEY` | [sct.ftqq.com](https://sct.ftqq.com) 获取 SendKey |
-| Telegram | `NOTIFY_TELEGRAM_BOT_TOKEN` / `NOTIFY_TELEGRAM_CHAT_ID` | @BotFather 建 bot |
-| SMTP 邮件 | `NOTIFY_SMTP_HOST` / `NOTIFY_SMTP_USER` / `NOTIFY_SMTP_PASS` / `NOTIFY_SMTP_TO` | 邮箱开启 SMTP 生成授权码 |
+兼容单账户 Secrets：`AZURE_TENANT_ID`、`AZURE_CLIENT_ID`、`AZURE_CLIENT_SECRET`，以及仓库变量 `TARGET_USERS`（逗号分隔）。不再使用旧版 `daily_calls`、`MIN_CALLS`、`MAX_CALLS`、`runs_per_day`。
 
-### 五、生成调度并试运行
+### 3. 允许持久账本和月度重建
 
-1. Settings → Actions → General → Actions permissions 选「Allow all actions...」
-2. Actions → **Rebuild Schedule** → Run workflow（生成正式调度并提交）
-3. Actions → **E5 KeepAlive** → Run workflow 测试
-4. 预期：日志出现 `今日目标抽定：XX 次（范围 70-90）`，推送为表格版汇总
+保活工作流声明 `contents: write`，通过内置 `GITHUB_TOKEN` 在独立 **e5-state** 分支保存 `state.json`。如果组织策略禁止写入，需要先调整该仓库的 Actions 权限，否则程序会停止，不会绕过账本执行。
 
-## 配置参考
+月度重建会修改 workflow 文件，使用单独的 Secret **REPO_TOKEN**：
 
-### schedule.yml（运行配置表 — 维护者唯一要改的文件）
+- 推荐创建仅限当前仓库的 fine-grained PAT，授予 **Contents: Read and write**、**Workflows: Read and write**。
+- 使用 classic PAT 时需要合适的仓库访问 scope 及 **workflow** scope。
+- Token 过期、没有权限或默认分支保护禁止直接提交时，重建会失败；保留旧的三个时点，主程序报告月份过期。此时检查 Actions 日志和 Token，而不是清空账本。
+
+### 4. 可选通知
+
+| 渠道 | Secrets |
+|---|---|
+| Server酱 | NOTIFY_SERVERCHAN_KEY |
+| Telegram | NOTIFY_TELEGRAM_BOT_TOKEN、NOTIFY_TELEGRAM_CHAT_ID |
+| SMTP | NOTIFY_SMTP_HOST、NOTIFY_SMTP_USER、NOTIFY_SMTP_PASS、NOTIFY_SMTP_TO |
+| SMTP 可选项 | NOTIFY_SMTP_PORT（默认 465）、NOTIFY_SMTP_FROM |
+
+正常运行默认只在末波通知；异常会尝试即时通知。没有配置任何渠道也可以运行，汇总保存在 GitHub Step Summary。已配置渠道的推送失败会令工作流失败，不会只打印“执行完成”。Telegram 长消息自动分段。
+
+### 5. 首次验证
+
+1. Actions → **Offline tests**，确认离线测试通过。
+2. Actions → **Rebuild Schedule** → Run workflow，按当前月生成三个时点；仓库已包含一份生成结果。
+3. Actions → **E5 KeepAlive** → Run workflow，执行当天剩余逻辑预算并通知。
+4. 查看 Step Summary 中活动结果、健康检查、清理、待清理记录；绿色只表示本次检查通过，不代表订阅续期。
+
+## 配置和生成
+
+只编辑 `schedule.yml`，然后运行 Rebuild Schedule：
 
 ```yaml
+daily_calls:
+  min: 70
+  max: 90
 waves:
-  - time: "05:00-07:00"    # 时间段（北京，24h，支持跨零点）
-    plan_min: 70            # 每天总量最小值
-    plan_max: 90            # 每天总量最大值（每天从 min~max 抽一个）
-    percent: "30-50"        # 本波完成【当天总量】的百分比
-    notify: false           # 本波跑完是否推送
-  - time: "07:00-09:00"
-    plan_min: 70
-    plan_max: 90
+  - time: "06:00-08:00"
     percent: "30-50"
     notify: false
-  - time: "09:00-11:00"
-    plan_min: 70
-    plan_max: 90
-    percent: "100"          # 最后一波必须 100（跑完剩余）
+  - time: "08:00-10:00"
+    percent: "30-50"
+    notify: false
+  - time: "10:00-12:00"
+    percent: "100"
     notify: true
-
-candidate_points: 8         # 每波候选触发点数量（每周换一批随机位置）
+seed: "gus0huo/E5-keepalive"
 ```
 
-| 字段 | 说明 | 示例 |
-|---|---|---|
-| `time` | 时间段（北京，支持跨零点） | `"05:00-07:00"` |
-| `plan_min` / `plan_max` | 每天每账户请求总数区间，每天抽一个 | `70` / `90` |
-| `percent` | 本波完成当天总量的百分比，末波必须 `100` | `"30-50"` |
-| `notify` | 本波跑完是否推送 | `false` |
-| `candidate_points` | 每波候选触发点数 | `8` |
+当前版本严格固定这三个时间窗，拒绝重叠、错序、短时间窗、非整数预算和倒序百分比。最后一波必须为 100。每日目标及前两波比例由北京日期和稳定账户身份确定，同日重试不会重新抽取目标。
 
-**改完 `schedule.yml` 后运行 Actions → Rebuild Schedule 生效。**
-
-### `E5_ACCOUNTS` 字段
-
-| 字段 | 说明 | 默认 |
-|---|---|---|
-| `name` | 账户别名 | 账户N |
-| `tenant_id` / `client_id` / `client_secret` | Azure 应用三件套 | 必填 |
-| `users` | 参与调用的 UPN 列表；`[]` 为租户内前 25 个 | `[]` |
-| `enable_writes` | 是否执行可回滚写操作 | `true` |
-| `expiry` | 手动指定到期日 | 空 |
-| `expiry_scan_user` | 扫描哪个邮箱推算到期日 | 第一个 user |
-
-## 运行节奏
-
-- 每周一自动更新一批候选触发点（每波 N 个随机位置，写入调度文件）
-- 每天各波从候选点中**抽签执行 1 个**（其余几秒退出），确保运行时间每天不同
-- 波次按 percent 递减执行当天预算，末波跑完剩余并推送表格汇总
-- 每日预算跨波累计（按北京日期记账），每天恰好完成 plan_min~plan_max 抽定的总量
-- 手动 Run workflow = 跑完当天剩余 + 推送
-
-## 推送示例
-
-```
-E5 KeepAlive 汇总：成功 49 / 失败 4 / 跳过 2
-运行时间 2026-11-03 05:04 UTC，耗时 123s
-
-| 账户 | 用户 | 今日请求 | 第1次 | 第2次 | 第3次 | 到期时间 |
-|---|---|---|---|---|---|---|
-| 主号 | 4 | 84/84 | 05:23（36） | 07:41（24） | 09:52（24） | 2026-12-26 |
-| 二号 | 2 | 72/72 | 05:23（31） | 07:41（17） | 09:52（24） | 2027-03-27 |
-
-- 主号：失败 0，跳过 0 ｜ DEVELOPERPACK_E5 Enabled（17/25 席）
-- 二号：失败 4，跳过 2 ｜ DEVELOPERPACK_E5 Enabled（4/25 席）
+```shell
+python -m pip install -r requirements.txt
+python tools/build_keepalive.py
+python tools/build_keepalive.py --month 2026-12
+python tools/build_keepalive.py --check
+python -m unittest discover -s tests -v
 ```
 
-## 常见问题
+`--check` 使用已提交 manifest 的月份验证文件一致性，不随 CI 执行日期变动；主程序另行检查当前月份是否过期。
 
-| 现象 | 原因 | 解决 |
-|---|---|---|
-| `invalid_client` / 401 | Secret 粘错或粘了「密码 ID」 | 重建 Secret |
-| 403 / Authorization_RequestDenied | 权限未授予管理员同意 | 补应用权限 + 管理员同意 |
-| `E5_ACCOUNTS 不是合法 JSON` | 缺逗号 / 中文引号 | jsonlint 校验后重贴 |
-| `User's mysite not found` / 507 | 用户未开通 OneDrive / 存储满 | 正常跳过 |
-| `IndentationError` | 粘贴缩进错乱 | 整文件替换 |
-| `网络异常（ReadTimeout）` | 偶发网络抖动 | 自动重试，无需干预 |
-| `获取用户列表失败（HTTP 403）` | User.Read.All 权限缺失 | 补权限 + 管理员同意 |
-| 定时没跑 | GitHub 调度延迟 / 60 天无提交被暂停 | Rebuild Schedule 每周自动提交，可忽略 |
-| Node.js deprecated 警告 | 平台提示 | 无害，可忽略 |
-| `订阅状态未查到` | Organization.Read.All 权限缺失 | 补权限（可选，不影响主功能） |
+## 记账、补跑和成功判定
 
-**额度**：每天 24 次轻量触发（多数几秒退出）+ 3 次真跑 + 每周 1 次生成器，月耗约 650 分钟，私有仓库免费额度 2000 分钟/月绰绰有余。
+- **逻辑预算**是计划动作额度，不是成功请求数，也不是精确网络请求上限。GET 预留 1 个单位，写入及其清理预留 2 个单位；确定拒绝创建时退回未使用的删除单位。健康检查、清理验证、重试等另行统计实际 HTTP 尝试。
+- 每个动作先持久化预留额度，再执行；响应及进度持续检查点保存。强制中断后不盲目重放该动作，保留预留额度并报告“结果不确定”，因此不会宣称精确一次执行或精确总请求数。
+- 第二波会检查第一波进度，第三波会检查前两波。同日手动运行继续当天剩余预算，已完成部分不重复执行。
+- 只有三个保活 cron，没有额外的保活看门狗。末波丢失无法保证当天补齐；下次运行报告上个运行日的未完成或失败波次，不把昨天的缺口隐瞒为今天的活动。若连续多天完全没有触发，脚本本身无法主动发出通知。
+- 活动失败、全部跳过且没有活动成功、结果不确定、待清理、配置错误、账本错误、通知失败均会令工作流失败。成功的用户解析不能掩盖活动失败。可选健康检查失败独立展示，不单独决定活动执行成功。
+- 工作流使用串行执行及 `queue: max`，不会因新候选点替换默认单个等待任务；仍受 GitHub 平台调度和队列上限影响。
 
-## 安全说明
+## 持久状态与写入恢复
 
-- 凭证只存于 GitHub Secrets，仓库中零明文；fork 者无法获取
-- 运行日志自动脱敏（UPN / GUID / 密码打码）
-- 建议每 1~2 年轮换客户端密码；定期核对开发者计划资料页剩余天数
-- 请遵守 GitHub Actions 与 Microsoft 服务条款，本项目仅供学习研究
+账本以 GitHub Contents API 的 SHA 做乐观并发检查，逐步提交到 e5-state；网络保存结果不明确时读取核对，不盲目覆盖或重发写入。初始分支一次性指向完整账本；文件缺失、损坏、冲突、权限失败都会停止新活动。没有使用 Actions Cache，也不受同一次 workflow 重试沿用缓存键的影响。
+
+本地运行使用 `.e5_state.json`，通过临时文件、flush/fsync 和原子替换保存。不要手动删除账本来“修复报错”，这会丢失预留额度和待清理信息。旧版 cache 不自动迁移；第一次部署 v2 会明确记录新账本，旧版当天已发生的调用不包含在新统计内。
+
+e5-state 包含散列账户标识、计数及写入恢复所需的用户/资源 ID 和随机标记；不保存凭证、邮箱地址、显示名称或邮件内容。**公开仓库的状态分支和历史也是公开的**，有元数据保密要求时请使用私有仓库。状态检查点会产生 Git 提交，可在保留当前账本和清理记录的前提下另行管理历史，程序不会自动强推或清空历史。
+
+显式开启写入后：
+
+1. 创建前保存唯一 UUID 标记和清理意图。
+2. POST 网络超时或 5xx 时不直接重发；后续按精确标记查找结果。
+3. 创建成功后保存资源 ID，验证标记和对象类型，再删除。
+4. 删除失败、标记改变或结果不确定时保留记录，后续运行继续检查并告警。不会扩大范围清理用户原有对象。
+5. 清理跨北京日期保留，关闭新写入不影响已有记录继续清理。移除账户前先完成清理，否则需要恢复凭证。
+
+未知 POST 的查询结果暂时为空时，程序保留记录，不声称对象不存在。长期无法确认的记录需要人工核对后处理；不会为获得绿色状态而自动丢弃。OneDrive 删除进入回收站，不等于永久删除。
+
+## 到期时间
+
+手动配置的有效 YYYY-MM-DD 优先，并明确标为“手动配置”。没有配置时，仅检查最近 120 天内最新 50 封邮件；来源须为精确的 microsoft.com 域、主题涉及开发者订阅，且到期短语后存在有效未来日期，才显示为邮件线索。不再从任意关键词邮件中抽取第一个日期，也不以任意“N 天”推断续期。
+
+这仍不是官方到期查询：发件人字段并不能验证邮件真伪，预览可能被截断，英文月份等格式可能无法识别。无法可靠提取就显示未知，请以开发者计划页面为准。
+
+## 代码结构
+
+```text
+main.py                   入口
+e5/config.py              严格配置和稳定账户身份
+e5/graph.py               认证、分类重试、HTTP 统计
+e5/state.py               本地原子保存与远程持久账本
+e5/runner.py              波次补跑、能力检查、写入清理、订阅线索
+e5/report.py               脱敏、汇总、通知
+e5/app.py                  主流程与退出状态
+tools/build_keepalive.py  每月调度生成与一致性检查
+tests/                    不访问真实账户的故障模拟和回归测试
+```
+
+GitHub Actions 引用固定 commit SHA。Python 依赖限制主版本范围；升级依赖或 Actions 时应运行完整离线测试。客户端密码需在到期前轮换，不能假定固定有效期。凭证权限与账户数据的备份由租户维护者管理。
 
 ## License
 

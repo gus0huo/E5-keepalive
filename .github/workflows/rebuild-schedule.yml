@@ -1,42 +1,77 @@
 name: Rebuild Schedule
 
 on:
-  workflow_dispatch:          # 手动：改完 schedule.yml 后点一下
+  workflow_dispatch:
   schedule:
-    - cron: '17 0 * * 1'      # 每周一 UTC 0:17（北京 8:17）更新一批新候选点
+    # UTC 月末 16:17 = 北京次日 00:17；仅北京每月 1 日真正生成。
+    - cron: '17 16 28-31 * *'
 
 permissions:
-  contents: read              # 推送走 PAT（GITHUB_TOKEN 被禁止改 workflow 文件）
+  contents: read
+
+concurrency:
+  group: e5-schedule-rebuild
+  cancel-in-progress: false
+  queue: max
 
 jobs:
   rebuild:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
+      - name: Decide monthly rebuild
+        id: due
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          python3 - <<'PY'
+          import os
+          from datetime import datetime, timedelta, timezone
+          now = datetime.now(timezone(timedelta(hours=8)))
+          due = os.environ['EVENT'] == 'workflow_dispatch' or now.day == 1
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as stream:
+              stream.write(f"run={str(due).lower()}\n")
+          PY
+      - name: Require workflow update token
+        if: steps.due.outputs.run == 'true'
+        env:
+          REPO_TOKEN: ${{ secrets.REPO_TOKEN }}
+        run: |
+          if [ -z "$REPO_TOKEN" ]; then
+            echo '::error::请配置具有当前仓库 Contents 和 Workflows 读写权限的 REPO_TOKEN'
+            exit 1
+          fi
       - name: Checkout
-        uses: actions/checkout@v5
+        if: steps.due.outputs.run == 'true'
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
+          ref: ${{ github.event.repository.default_branch }}
           token: ${{ secrets.REPO_TOKEN }}
-
       - name: Setup Python
-        uses: actions/setup-python@v6
+        if: steps.due.outputs.run == 'true'
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.11'
-
       - name: Install dependencies
-        run: pip install -r requirements.txt
-
-      - name: 生成 keepalive.yml
-        run: python tools/build_keepalive.py
-
-      - name: 提交变更
+        if: steps.due.outputs.run == 'true'
+        run: python -m pip install -r requirements.txt
+      - name: Generate and validate
+        if: steps.due.outputs.run == 'true'
+        run: |
+          python tools/build_keepalive.py
+          python -m unittest discover -s tests -v
+          python tools/build_keepalive.py --check
+      - name: Commit monthly slots
+        if: steps.due.outputs.run == 'true'
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add .github/workflows/keepalive.yml
+          git add .github/workflows/keepalive.yml schedule.json
           if git diff --cached --quiet; then
-            echo "候选点无变化，跳过提交"
+            echo '本月时点无变化，跳过提交'
           else
-            git commit -m "chore: 更新每周运行候选点"
-            git push
+            git commit -m 'chore: regenerate monthly Beijing schedule'
+            git push origin "HEAD:$DEFAULT_BRANCH"
           fi

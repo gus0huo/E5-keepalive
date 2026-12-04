@@ -1,337 +1,180 @@
 #!/usr/bin/env python3
-"""
-tools/build_keepalive.py —— 读取 schedule.yml，生成 .github/workflows/keepalive.yml
-
-抽签模式（静态 cron + 每日抽签）：
-- 每个时间段生成 candidate_points 个候选触发点（每周换一批，位置随机）
-- 每日运行时从候选点中抽签选 1 个执行（其余几秒退出），每天不同
-- cron 静态稳定（每周才更新），GitHub 调度器始终同步，不会漏跑
-- 一般不需要手动运行：Actions -> Rebuild Schedule 会自动调用本脚本
-"""
-
+"""Generate exactly three daily UTC crons from monthly Beijing time slots."""
 from __future__ import annotations
 
+import argparse
+import hashlib
+import json
 import random
 import re
 import sys
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
-try:
-    import yaml
-except ImportError:
-    sys.exit("缺少 PyYAML，请先安装：pip install pyyaml")
+import yaml
 
-CONFIG_PATH = "schedule.yml"
-OUTPUT_PATH = ".github/workflows/keepalive.yml"
-
-
-def die(msg: str) -> None:
-    sys.exit(f"[配置错误] {msg}")
+ROOT = Path(__file__).resolve().parents[1]
+WINDOWS = ((360, 480), (480, 600), (600, 720))
+CHECKOUT = "fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09"
+PYTHON = "ece7cb06caefa5fff74198d8649806c4678c61a1"
 
 
-def parse_hhmm(text, where: str) -> int:
-    """'05:30' -> 当日分钟数 330"""
-    parts = str(text).strip().split(":")
-    if len(parts) != 2:
-        die(f"{where} 应为 HH:MM 格式（如 05:00），实际是：{text!r}")
-    try:
-        h, m = int(parts[0]), int(parts[1])
-    except ValueError:
-        die(f"{where} 应为 HH:MM 格式（如 05:00），实际是：{text!r}")
-    if not (0 <= h <= 23 and 0 <= m <= 59):
-        die(f"{where} 超出 00:00-23:59 范围：{text!r}")
-    return h * 60 + m
+def integer(value, label, lo, hi):
+    if type(value) is not int or not lo <= value <= hi:
+        raise ValueError(f"{label} 必须为 {lo}–{hi} 的整数")
+    return value
 
 
-def parse_positive_int(value, where: str) -> int:
-    """'70' / 70 -> 70，必须为正整数"""
-    if value is None or isinstance(value, bool):
-        die(f"{where} 缺少字段")
-    if isinstance(value, (int, float)):
-        v = int(value)
-    else:
-        s = str(value).strip()
-        if not s.isdigit():
-            die(f"{where} 应为正整数，实际是：{value!r}")
-        v = int(s)
-    if v <= 0:
-        die(f"{where} 需为正数：{value!r}")
-    return v
+def hhmm(value):
+    if not isinstance(value, str) or not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", value):
+        raise ValueError("time 必须使用 HH:MM-HH:MM")
+    hour, minute = map(int, value.split(":"))
+    return hour * 60 + minute
 
 
-def parse_percent(value, where: str) -> str:
-    """'30-50' -> '30-50'；'40' -> '40'；'100' / 'rest' -> 'rest'"""
-    s = str(value if value is not None else "").strip().replace("%", "").replace("％", "")
-    if s.lower() in ("rest", "剩余", "100"):
-        return "rest"
-    m = re.match(r"^(\d{1,3})(?:\s*[-~—]\s*(\d{1,3}))?$", s)
-    if not m:
-        die(f'{where} percent 应为 "30-50"、"40" 或 "100"（跑完剩余），实际是：{value!r}')
-    lo = int(m.group(1))
-    hi = int(m.group(2)) if m.group(2) else lo
-    for v in (lo, hi):
-        if not 1 <= v <= 100:
-            die(f"{where} percent 需在 1-100 之间：{value!r}")
-    return f"{lo}-{hi}" if lo != hi else str(lo)
-
-
-def load_config():
-    try:
-        with open(CONFIG_PATH, encoding="utf-8") as f:
-            cfg = yaml.safe_load(f) or {}
-    except FileNotFoundError:
-        die(f"找不到 {CONFIG_PATH}（应位于仓库根目录）")
-    except yaml.YAMLError as exc:
-        die(f"{CONFIG_PATH} 不是合法 YAML：{exc}")
-
-    # 旧字段提示
-    if "rotate" in cfg:
-        print("[提示] rotate 已固定为 weekly，此字段被忽略")
-
-    n_points = int(cfg.get("candidate_points", 8))
-    if not 2 <= n_points <= 16:
-        die("candidate_points 需在 2~16 之间")
-
-    waves_raw = cfg.get("waves") or []
-    if not waves_raw:
-        die("waves 为空，至少配置一个时间段")
-
+def load_config(path):
+    cfg = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(cfg, dict) or set(cfg) - {"daily_calls", "waves", "seed"}:
+        raise ValueError("配置包含无效字段；请使用新版 schedule.yml")
+    plan = cfg.get("daily_calls")
+    if not isinstance(plan, dict) or set(plan) != {"min", "max"}:
+        raise ValueError("daily_calls 必须包含 min 和 max")
+    lo, hi = (integer(plan.get(k), f"daily_calls.{k}", 1, 1000) for k in ("min", "max"))
+    if lo > hi:
+        raise ValueError("daily_calls.min 不能大于 max")
+    waves = cfg.get("waves")
+    if not isinstance(waves, list) or len(waves) != 3:
+        raise ValueError("必须配置三个波次")
     parsed = []
-    plan_ref = None
-    for i, w in enumerate(waves_raw):
-        where = f"waves[{i}]"
-
-        if "plan" in w:
-            die(f"{where} 的 plan 字段已更名，请改用 plan_min 和 plan_max")
-
-        time_str = str(w.get("time", ""))
-        if "-" not in time_str:
-            die(f'{where} 缺少 time 或格式错误，应为 "HH:MM-HH:MM"')
-        left, right = time_str.split("-", 1)
-        start = parse_hhmm(left, f"{where}.time")
-        end = parse_hhmm(right, f"{where}.time")
-        if start == end:
-            die(f"{where} 起止时间相同：{time_str}")
-
-        plan_min = parse_positive_int(w.get("plan_min"), f"{where}.plan_min")
-        plan_max = parse_positive_int(w.get("plan_max"), f"{where}.plan_max")
-        if plan_min > plan_max:
-            die(f"{where} plan_min（{plan_min}）不能大于 plan_max（{plan_max}）")
-        if plan_ref is None:
-            plan_ref = (plan_min, plan_max)
-        elif (plan_min, plan_max) != plan_ref:
-            die(f"各行的 plan_min/plan_max 必须一致（每天总量）：{where} 不同于第一行")
-
-        percent = parse_percent(w.get("percent"), where)
-        parsed.append({
-            "index": i, "label": time_str,
-            "start": start, "end": end,
-            "notify": "true" if w.get("notify") else "false",
-            "percent": percent,
-        })
-
-    last = parsed[-1]
-    if last["percent"] != "rest":
-        die(f'最后一波（{last["label"]}）的 percent 必须是 100（跑完剩余）')
-    for w in parsed[:-1]:
-        if w["percent"] == "rest":
-            die(f'只有最后一波可以填 100/rest，waves[{w["index"]}] 不是最后一波')
-
-    plan_env = f"{plan_ref[0]}-{plan_ref[1]}" if plan_ref[0] != plan_ref[1] else str(plan_ref[0])
-    return parsed, plan_env, n_points
+    for index, wave in enumerate(waves):
+        if not isinstance(wave, dict) or set(wave) != {"time", "percent", "notify"}:
+            raise ValueError("每波只能包含 time、percent、notify")
+        if not isinstance(wave["time"], str) or wave["time"].count("-") != 1:
+            raise ValueError("time 必须使用 HH:MM-HH:MM")
+        left, right = wave["time"].split("-")
+        bounds = hhmm(left), hhmm(right)
+        if bounds != WINDOWS[index]:
+            raise ValueError("三个波次必须依次为 06:00-08:00、08:00-10:00、10:00-12:00（北京）")
+        if type(wave["notify"]) is not bool:
+            raise ValueError("notify 必须为 true/false，不能加引号")
+        value = wave["percent"]
+        if isinstance(value, bool) or not isinstance(value, (str, int)):
+            raise ValueError("percent 必须是整数或区间字符串")
+        text = str(value)
+        if index == 2:
+            if text != "100":
+                raise ValueError("末波 percent 必须为 100")
+            pct = [100, 100]
+        else:
+            match = re.fullmatch(r"(\d{1,2})(?:-(\d{1,2}))?", text)
+            if not match:
+                raise ValueError("前两波 percent 必须为 1–99 或递增区间，如 30-50")
+            pct = [int(match[1]), int(match[2] or match[1])]
+            if not 1 <= pct[0] <= pct[1] <= 99:
+                raise ValueError("percent 区间必须递增且位于 1–99")
+        parsed.append({"id": f"w{index + 1}", "window": wave["time"], "percent": pct, "notify": wave["notify"]})
+    seed = cfg.get("seed", "gus0huo/E5-keepalive")
+    if not isinstance(seed, str) or not seed.strip():
+        raise ValueError("seed 必须是非空字符串")
+    return [lo, hi], parsed, seed
 
 
-def rotation_period() -> str:
-    """候选触发点的更换周期（每周一批，北京时间）。"""
-    now = datetime.now(timezone.utc) + timedelta(hours=8)
-    iso_year, iso_week, _ = now.isocalendar()
-    return f"{iso_year}-W{iso_week:02d}"
-
-
-def pick_points(wave: dict, n_points: int, period: str, used: set) -> list[tuple[int, int]]:
-    """在时间段内抽 n_points 个候选触发点（北京时间），换算为 UTC (小时, 分钟)。
-    位置由每周种子决定 → 每周一自动换一批新位置。"""
-    duration = (wave["end"] - wave["start"]) % 1440
-    count = min(n_points, duration)
-    rng = random.Random(f"points|{period}|{wave['index']}|{wave['label']}")
-    offsets = sorted(rng.sample(range(duration), count))
-
-    points: list[tuple[int, int]] = []
-    for off in offsets:
-        utc_minutes = (wave["start"] + off - 8 * 60) % 1440
-        key = (utc_minutes // 60, utc_minutes % 60)
-        while key in used:
-            utc_minutes = (utc_minutes + 1) % 1440
-            key = (utc_minutes // 60, utc_minutes % 60)
-        used.add(key)
-        points.append(key)
-    return sorted(points)
-
-
-# --------------------------------------------------------------------------- #
-# keepalive.yml 模板
-# --------------------------------------------------------------------------- #
-TEMPLATE = """# ============================================================
-# 此文件由 tools/build_keepalive.py 自动生成，请勿直接修改！
-# 要调整运行时间/波次/每天总量：改仓库根目录的 schedule.yml，
-# 然后运行 Actions -> Rebuild Schedule（每周一自动更新候选点）
-# 生成时间：@@GENERATED_AT@@ / 候选批次：@@PERIOD@@ / 每天总量：@@PLAN@@
-# ============================================================
+def generate(config, period):
+    if not re.fullmatch(r"20\d{2}-(?:0[1-9]|1[0-2])", period):
+        raise ValueError("月份必须为 YYYY-MM")
+    plan, waves, seed = load_config(config)
+    for index, wave in enumerate(waves):
+        # A stable monthly seed makes manual re-generation idempotent.
+        key = hashlib.sha256(f"monthly-v2|{seed}|{period}|{wave['id']}".encode()).hexdigest()
+        minute = random.Random(key).randrange(*WINDOWS[index])
+        wave["beijing_time"] = f"{minute // 60:02d}:{minute % 60:02d}"
+        utc = (minute - 480) % 1440
+        wave["cron"] = f"{utc % 60} {utc // 60} * * *"
+    manifest = {"version": 2, "period": period, "timezone": "Asia/Shanghai", "daily_calls": plan, "waves": waves}
+    crons = "\n".join(f"    - cron: '{w['cron']}'  # 北京 {w['beijing_time']} / {w['window']}" for w in waves)
+    workflow = f"""# Generated by tools/build_keepalive.py; edit schedule.yml and rebuild.
+# Monthly slots: {period}. Exactly three daily triggers; no daily lottery.
 name: E5 KeepAlive
 
 on:
-  workflow_dispatch:          # 手动触发（照跑 + 推送，方便测试）
+  workflow_dispatch:
   schedule:
-@@SCHEDULE@@
+{crons}
 
 permissions:
-  contents: read
+  contents: write  # Durable checkpoints are written only to e5-state by the app.
 
 concurrency:
   group: e5-keepalive
   cancel-in-progress: false
+  queue: max
 
 jobs:
   keepalive:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 45
     steps:
-      # 抽签步骤：没中签的候选点在这里几秒退出，不产生实质消耗
-      - name: Decide slot
-        id: decide
-        env:
-          EVENT: ${{ github.event_name }}
-          SCHEDULE: ${{ github.event.schedule }}
-        run: |
-          python3 - <<'PYEOF'
-          import hashlib
-          import os
-          from datetime import datetime, timedelta, timezone
-
-          # (UTC小时, UTC分钟) -> (波次名, 槽位号, 是否末波, 是否推送, 本波百分比)
-          SLOTS = @@SLOTS@@
-          N_POINTS = @@N_POINTS@@
-
-          event = os.environ.get("EVENT", "")
-          schedule = os.environ.get("SCHEDULE", "")
-
-          if event != "schedule":
-              run, notify, window, is_last, pct = "true", "true", "manual", "true", "rest"
-              print("手动触发 -> window=manual（照跑 + 推送）")
-          else:
-              parts = schedule.split()
-              key = (int(parts[1]), int(parts[0]))
-              window, slot, is_last, notify, pct = SLOTS.get(key, ("unknown", -1, "true", "false", "rest"))
-              date = (datetime.now(timezone.utc) + timedelta(hours=8)).strftime("%Y-%m-%d")
-              chosen = int(hashlib.sha256(f"pick|{date}|{window}".encode()).hexdigest(), 16) % N_POINTS
-              run = "true" if slot == chosen else "false"
-              print(f"schedule={schedule!r} wave={window} slot={slot} chosen={chosen} -> run={run}")
-
-          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
-              f.write(f"run={run}\\nnotify={notify}\\nwindow={window}\\nis_last={is_last}\\npercent={pct}\\n")
-          PYEOF
-
       - name: Checkout
-        if: steps.decide.outputs.run == 'true'
-        uses: actions/checkout@v5
-
+        uses: actions/checkout@{CHECKOUT} # v5
+        with:
+          persist-credentials: false
       - name: Setup Python
-        if: steps.decide.outputs.run == 'true'
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@{PYTHON} # v6
         with:
           python-version: '3.11'
-
       - name: Install dependencies
-        if: steps.decide.outputs.run == 'true'
-        run: pip install -r requirements.txt
-
-      # 取回今天的账本（昨天的会自动作废）
-      - name: Restore daily state
-        if: steps.decide.outputs.run == 'true'
-        uses: actions/cache/restore@v5
-        with:
-          path: .e5_state.json
-          key: e5-state-${{ github.run_id }}
-          restore-keys: |
-            e5-state-
-
-      - name: Run keepalive
-        if: steps.decide.outputs.run == 'true'
+        run: python -m pip install -r requirements.txt
+      - name: Run sandbox checks
         env:
-          # ---- 运行场次（由 Decide slot 输出）----
-          RUN_WINDOW: ${{ steps.decide.outputs.window }}
-          IS_LAST: ${{ steps.decide.outputs.is_last }}
-          WAVE_PERCENT: ${{ steps.decide.outputs.percent }}
-          # ---- E5 账户（JSON 内 daily_calls 已失效，每天总量统一来自 schedule.yml）----
-          E5_ACCOUNTS: ${{ secrets.E5_ACCOUNTS }}
-          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
-          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
-          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
-          TARGET_USERS: ${{ vars.TARGET_USERS }}
-          DAILY_CALLS: "@@PLAN@@"
-          MIN_CALLS: ${{ vars.MIN_CALLS }}
-          MAX_CALLS: ${{ vars.MAX_CALLS }}
-          ENABLE_WRITES: ${{ vars.ENABLE_WRITES }}
-          # ---- 通知 ----
-          NOTIFY_ENABLED: ${{ steps.decide.outputs.notify }}
-          NOTIFY_SERVERCHAN_KEY: ${{ secrets.NOTIFY_SERVERCHAN_KEY }}
-          NOTIFY_TELEGRAM_BOT_TOKEN: ${{ secrets.NOTIFY_TELEGRAM_BOT_TOKEN }}
-          NOTIFY_TELEGRAM_CHAT_ID: ${{ secrets.NOTIFY_TELEGRAM_CHAT_ID }}
-          NOTIFY_SMTP_HOST: ${{ secrets.NOTIFY_SMTP_HOST }}
-          NOTIFY_SMTP_PORT: ${{ secrets.NOTIFY_SMTP_PORT }}
-          NOTIFY_SMTP_USER: ${{ secrets.NOTIFY_SMTP_USER }}
-          NOTIFY_SMTP_PASS: ${{ secrets.NOTIFY_SMTP_PASS }}
-          NOTIFY_SMTP_TO: ${{ secrets.NOTIFY_SMTP_TO }}
+          STATE_GITHUB_TOKEN: ${{{{ github.token }}}}
+          SCHEDULE_CRON: ${{{{ github.event.schedule }}}}
+          MAX_RUNTIME_SECONDS: '1800'
+          E5_ACCOUNTS: ${{{{ secrets.E5_ACCOUNTS }}}}
+          AZURE_TENANT_ID: ${{{{ secrets.AZURE_TENANT_ID }}}}
+          AZURE_CLIENT_ID: ${{{{ secrets.AZURE_CLIENT_ID }}}}
+          AZURE_CLIENT_SECRET: ${{{{ secrets.AZURE_CLIENT_SECRET }}}}
+          TARGET_USERS: ${{{{ vars.TARGET_USERS }}}}
+          ENABLE_WRITES: ${{{{ vars.ENABLE_WRITES }}}}
+          NOTIFY_SERVERCHAN_KEY: ${{{{ secrets.NOTIFY_SERVERCHAN_KEY }}}}
+          NOTIFY_TELEGRAM_BOT_TOKEN: ${{{{ secrets.NOTIFY_TELEGRAM_BOT_TOKEN }}}}
+          NOTIFY_TELEGRAM_CHAT_ID: ${{{{ secrets.NOTIFY_TELEGRAM_CHAT_ID }}}}
+          NOTIFY_SMTP_HOST: ${{{{ secrets.NOTIFY_SMTP_HOST }}}}
+          NOTIFY_SMTP_PORT: ${{{{ secrets.NOTIFY_SMTP_PORT }}}}
+          NOTIFY_SMTP_USER: ${{{{ secrets.NOTIFY_SMTP_USER }}}}
+          NOTIFY_SMTP_PASS: ${{{{ secrets.NOTIFY_SMTP_PASS }}}}
+          NOTIFY_SMTP_TO: ${{{{ secrets.NOTIFY_SMTP_TO }}}}
+          NOTIFY_SMTP_FROM: ${{{{ secrets.NOTIFY_SMTP_FROM }}}}
         run: python main.py
-
-      # 保存今天的账本（即使运行失败也保存）
-      - name: Save daily state
-        if: always() && steps.decide.outputs.run == 'true'
-        uses: actions/cache/save@v5
-        with:
-          path: .e5_state.json
-          key: e5-state-${{ github.run_id }}
 """
+    return json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", workflow
 
 
-def build() -> None:
-    waves, plan_env, n_points = load_config()
-    period = rotation_period()
-
-    used: set = set()
-    slots: dict = {}
-    schedule_lines: list[str] = []
-    for i, wave in enumerate(waves):
-        name = f"w{i + 1}"
-        is_last = "true" if i == len(waves) - 1 else "false"
-        points = pick_points(wave, n_points, period, used)
-        pct_label = wave["percent"] if wave["percent"] != "rest" else "100%跑完剩余"
-        schedule_lines.append(
-            f"    # ==== {name}：北京时间 {wave['label']}（{period} 批次，{len(points)} 个候选）"
-            f"｜每天总量 {plan_env}，本波 {pct_label} ===="
-        )
-        for slot, (h, m) in enumerate(points):
-            slots[(h, m)] = (name, slot, is_last, wave["notify"], wave["percent"])
-            bj = (h * 60 + m + 480) % 1440
-            schedule_lines.append(
-                f"    - cron: '{m} {h} * * *'   # {name} 候选 {slot + 1}：{bj // 60:02d}:{bj % 60:02d}"
-            )
-        schedule_lines.append("")
-
-    slots_lines = ",\n".join(f"            {key}: {slots[key]!r}" for key in sorted(slots))
-    content = (
-        TEMPLATE
-        .replace("@@GENERATED_AT@@", datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"))
-        .replace("@@PERIOD@@", period)
-        .replace("@@PLAN@@", plan_env)
-        .replace("@@SCHEDULE@@", "\n".join(schedule_lines).rstrip())
-        .replace("@@SLOTS@@", "{\n" + slots_lines + ",\n          }")
-        .replace("@@N_POINTS@@", str(n_points))
-    )
-    with open(OUTPUT_PATH, "w", encoding="utf-8") as f:
-        f.write(content)
-    print(f"已生成 {OUTPUT_PATH}（批次 {period}，每天总量 {plan_env}，每波 {n_points} 个候选，共 {len(slots)} 个触发点）")
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--month", help="YYYY-MM，默认当前北京时间月份")
+    parser.add_argument("--check", action="store_true", help="检查已提交文件与配置一致；使用 manifest 的月份")
+    args = parser.parse_args(argv)
+    period = args.month or datetime.now(timezone(timedelta(hours=8))).strftime("%Y-%m")
+    try:
+        if args.check and not args.month:
+            period = json.loads((ROOT / "schedule.json").read_text(encoding="utf-8"))["period"]
+        manifest, workflow = generate(ROOT / "schedule.yml", period)
+        files = {ROOT / "schedule.json": manifest, ROOT / ".github/workflows/keepalive.yml": workflow}
+        if args.check:
+            if any(not path.exists() or path.read_text(encoding="utf-8") != content for path, content in files.items()):
+                raise ValueError("生成文件与配置不一致，请运行 python tools/build_keepalive.py")
+            print("调度配置与生成文件一致")
+        else:
+            for path, content in files.items():
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(content, encoding="utf-8", newline="\n")
+            data = json.loads(manifest)
+            print(f"已生成 {period} 每月固定时点（北京）：" + "、".join(w["beijing_time"] for w in data["waves"]))
+    except (ValueError, OSError, KeyError, TypeError, yaml.YAMLError) as exc:
+        print(f"调度生成失败：{exc}", file=sys.stderr)
+        return 2
+    return 0
 
 
 if __name__ == "__main__":
-    build()
+    raise SystemExit(main())
