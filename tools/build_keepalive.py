@@ -221,11 +221,11 @@ jobs:
           else:
               parts = schedule.split()
               key = (int(parts[1]), int(parts[0]))
-              wave, slot, is_last, notify, pct = SLOTS.get(key, ("unknown", -1, "true", "false", "rest"))
+              window, slot, is_last, notify, pct = SLOTS.get(key, ("unknown", -1, "true", "false", "rest"))
               date = (datetime.now(timezone.utc) + timedelta(hours=8)).strftime("%Y-%m-%d")
-              chosen = int(hashlib.sha256(f"pick|{date}|{wave}".encode()).hexdigest(), 16) % N_POINTS
+              chosen = int(hashlib.sha256(f"pick|{date}|{window}".encode()).hexdigest(), 16) % N_POINTS
               run = "true" if slot == chosen else "false"
-              print(f"schedule={schedule!r} wave={wave} slot={slot} chosen={chosen} -> run={run}")
+              print(f"schedule={schedule!r} wave={window} slot={slot} chosen={chosen} -> run={run}")
 
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
               f.write(f"run={run}\\nnotify={notify}\\nwindow={window}\\nis_last={is_last}\\npercent={pct}\\n")
