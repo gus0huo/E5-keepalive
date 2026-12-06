@@ -1,1 +1,1 @@
-{"accounts":{},"cleanup":[],"day":"2026-12-06","version":2}
+{"accounts":{"654c8d453eb9ecf2502c3e6113c6f9e9":{"capability_checked":[],"disabled":[],"pending":null,"stats":{"activity":{"attempts":0,"fail":0,"ok":0,"retry":0,"skip":0,"uncertain":0},"cleanup":{"attempts":0,"fail":0,"ok":0,"retry":0,"skip":0,"uncertain":0},"health":{"attempts":0,"fail":0,"ok":0,"retry":0,"skip":0,"uncertain":0}},"target":79,"unknown_jobs":0,"used":0,"user_disabled":{},"waves":{}}},"cleanup":[],"day":"2026-12-06","version":2}
